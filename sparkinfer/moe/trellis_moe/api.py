@@ -31,6 +31,18 @@ from ._impl import (
 from ._impl import (
     run_trellis_moe as run,
 )
+from ._lora_impl import (
+    TrellisLoRABinding as LoRABinding,
+)
+from ._lora_impl import (
+    TrellisLoRAPlan as LoRAPlan,
+)
+from ._lora_impl import (
+    bind_trellis_lora as bind_lora,
+)
+from ._lora_impl import (
+    plan_trellis_lora as plan_lora,
+)
 
 
 def is_supported(device=None) -> bool:
@@ -41,12 +53,16 @@ def is_supported(device=None) -> bool:
 __all__ = [
     "Binding",
     "Caps",
+    "LoRABinding",
+    "LoRAPlan",
     "Plan",
     "Weights",
     "bind",
+    "bind_lora",
     "clear_caches",
     "is_supported",
     "plan",
+    "plan_lora",
     "prepare_weights",
     "run",
 ]

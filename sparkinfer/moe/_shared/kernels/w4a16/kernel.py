@@ -499,11 +499,19 @@ class W4A16GemmCompileResult:
     moe_block_size: int
     max_m_blocks: int
     blocks_per_sm: int
+    size_m: int = 0
+    size_n: int = 0
+    size_k: int = 0
+    num_experts: int = 0
+    top_k: int = 0
+    element_dtype: str = "bf16"
     weight_layout: str = "packed"
     scale_format: str = "e4m3_k16"
     w13_layout: str = "w13"
     dense_route_fast_path: bool = False
     trellis_bits: int = 3
+    dual_a: bool = False
+    route_major_a: bool = False
 
 
 @dataclass(frozen=True)
@@ -523,6 +531,7 @@ class W4A16TopKSumCompileResult:
     m: int
     topk: int
     hidden_size: int
+    element_dtype: str = "bf16"
     full_rotation: bool = False
     num_experts: int = 0
     route_num_experts: int = 0
@@ -6807,6 +6816,8 @@ def compile_w4a16_gemm(
     w13_layout: str = "packed",
     trellis_bits: int = 3,
     dense_route_fast_path: bool = False,
+    dual_a: bool = False,
+    route_major_a: bool = False,
 ) -> W4A16GemmCompileResult:
     scale_format = _normalize_scale_format(scale_format)
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
@@ -6831,6 +6842,8 @@ def compile_w4a16_gemm(
         w13_layout=w13_layout,
         trellis_bits=trellis_bits,
         dense_route_fast_path=bool(dense_route_fast_path),
+        dual_a=bool(dual_a),
+        route_major_a=bool(route_major_a),
         schedule_whole_tiles=weight_layout == "trellis3_t256",
     )
     cache_key = (
@@ -6844,6 +6857,11 @@ def compile_w4a16_gemm(
             cached,
             max_m_blocks=max_m_blocks,
             blocks_per_sm=kernel.blocks_per_sm,
+            size_m=int(size_m),
+            size_n=int(size_n),
+            size_k=int(size_k),
+            num_experts=int(num_experts),
+            top_k=int(top_k),
         )
 
     compile_size_m = _fake_m_for_specialization(size_m)
@@ -6948,11 +6966,19 @@ def compile_w4a16_gemm(
         moe_block_size=moe_block_size,
         max_m_blocks=max_m_blocks,
         blocks_per_sm=kernel.blocks_per_sm,
+        size_m=int(size_m),
+        size_n=int(size_n),
+        size_k=int(size_k),
+        num_experts=int(num_experts),
+        top_k=int(top_k),
+        element_dtype=element_dtype,
         weight_layout=weight_layout,
         scale_format=scale_format,
         w13_layout=w13_layout,
         dense_route_fast_path=bool(dense_route_fast_path),
         trellis_bits=int(trellis_bits),
+        dual_a=bool(dual_a),
+        route_major_a=bool(route_major_a),
     )
     _CACHE[cache_key] = result
     return result
@@ -8188,6 +8214,7 @@ def compile_w4a16_topk_sum(
         m=0,
         topk=topk,
         hidden_size=hidden_size,
+        element_dtype=element_dtype,
         full_rotation=bool(full_rotation),
         num_experts=int(num_experts),
         route_num_experts=int(route_num_experts),
@@ -8196,6 +8223,92 @@ def compile_w4a16_topk_sum(
     )
     _SUM_CACHE[cache_key] = result
     return result
+
+
+def launch_w4a16_topk_sum(
+    launch: W4A16TopKSumCompileResult,
+    *,
+    route_output: torch.Tensor,
+    output: torch.Tensor,
+    active_m: int,
+    stream: cuda.CUstream | None = None,
+) -> None:
+    """Launch a precompiled unrotated route reduction."""
+    if not isinstance(launch, W4A16TopKSumCompileResult):
+        raise TypeError("launch must come from compile_w4a16_topk_sum")
+    if launch.full_rotation:
+        raise ValueError(
+            "launch_w4a16_topk_sum is the unrotated reduction; "
+            "use the full-rotation launch path for SVH transforms"
+        )
+    if int(active_m) < 1:
+        raise ValueError(f"active_m must be positive, got {active_m}")
+    expected_dtype = (
+        torch.float16 if launch.element_dtype == "fp16" else torch.bfloat16
+    )
+    if (
+        route_output.dtype != expected_dtype
+        or output.dtype != expected_dtype
+        or route_output.device != output.device
+    ):
+        raise TypeError(
+            "route_output and output must share the compiled element dtype "
+            f"{expected_dtype} and one device"
+        )
+    if not route_output.is_cuda or not route_output.is_contiguous():
+        raise ValueError("route_output must be a contiguous CUDA tensor")
+    if not output.is_cuda or not output.is_contiguous():
+        raise ValueError("output must be a contiguous CUDA tensor")
+    if int(route_output.numel()) < (
+        int(active_m) * int(launch.topk) * int(launch.hidden_size)
+    ):
+        raise ValueError("route_output is smaller than the active reduction")
+    if int(output.numel()) < int(active_m) * int(launch.hidden_size):
+        raise ValueError("output is smaller than the active reduction")
+
+    element_type = _cutlass_element_dtype(launch.element_dtype)
+    dummy_addr = output.data_ptr()
+    stream = current_cuda_stream() if stream is None else stream
+    launch.compiled(
+        make_ptr(
+            element_type,
+            route_output.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            element_type,
+            output.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            cutlass.Float32,
+            dummy_addr,
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        make_ptr(
+            cutlass.Int32,
+            dummy_addr,
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        make_ptr(
+            cutlass.Int32,
+            dummy_addr,
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        make_ptr(
+            cutlass.Float16,
+            dummy_addr,
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        int(active_m),
+        stream,
+    )
 
 
 def _w4a16_small_m_direct_launch_flat(
@@ -9195,6 +9308,8 @@ def _compile_w4a16_gemm_launch(
     w13_layout: str = "packed",
     trellis_bits: int = 3,
     dense_route_fast_path: bool = False,
+    dual_a: bool = False,
+    route_major_a: bool = False,
     route_slots: int | None = None,
     force_tile_config: tuple[int, int] | None = None,
 ) -> _W4A16GemmLaunch:
@@ -9250,6 +9365,8 @@ def _compile_w4a16_gemm_launch(
         w13_layout=w13_layout,
         trellis_bits=trellis_bits,
         dense_route_fast_path=bool(dense_route_fast_path),
+        dual_a=bool(dual_a),
+        route_major_a=bool(route_major_a),
     )
     if route_slots is None:
         if packed_route_indices is None:
@@ -9268,6 +9385,104 @@ def _compile_w4a16_gemm_launch(
         scratch=c_tmp,
     )
     return _W4A16GemmLaunch(kernel=kernel, c_tmp=c_tmp)
+
+
+def launch_w4a16_gemm(
+    launch: W4A16GemmCompileResult,
+    *,
+    a: torch.Tensor,
+    a_alt: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    packed_route_indices: torch.Tensor,
+    block_expert_ids: torch.Tensor,
+    packed_route_count: torch.Tensor,
+    topk_weights: torch.Tensor,
+    c_tmp: torch.Tensor,
+    workspace: torch.Tensor,
+    active_m: int,
+    stream: cuda.CUstream | None = None,
+) -> None:
+    """Launch one precompiled routed W4A16 GEMM with caller-owned storage."""
+    if not isinstance(launch, W4A16GemmCompileResult):
+        raise TypeError("launch must come from compile_w4a16_gemm")
+    if int(active_m) < 1 or int(active_m) > int(launch.size_m):
+        raise ValueError(
+            "active_m is outside the routed GEMM capacity: "
+            f"active_m={active_m}, capacity={int(launch.size_m)}"
+        )
+    element_dtype = _cutlass_element_dtype(launch.element_dtype)
+    for name, tensor in (
+        ("a", a),
+        ("a_alt", a_alt),
+        ("output", output),
+    ):
+        if _normalize_element_dtype(tensor.dtype) != launch.element_dtype:
+            raise TypeError(
+                f"{name} must use {launch.element_dtype}, got {tensor.dtype}"
+            )
+        if not tensor.is_cuda or not tensor.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous CUDA tensor")
+    if a.device != output.device or a_alt.device != output.device:
+        raise ValueError("routed GEMM activations must share one CUDA device")
+    if launch.dual_a and a.data_ptr() == a_alt.data_ptr():
+        raise ValueError("dual-A routed GEMM operands must not alias")
+    for name, tensor, dtype in (
+        ("packed_route_indices", packed_route_indices, torch.int32),
+        ("block_expert_ids", block_expert_ids, torch.int32),
+        ("packed_route_count", packed_route_count, torch.int32),
+        ("workspace", workspace, torch.int32),
+    ):
+        if tensor.dtype != dtype or tensor.device != output.device:
+            raise TypeError(f"{name} must be {dtype} on {output.device}")
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    if c_tmp.dtype != torch.float32 or c_tmp.device != output.device:
+        raise TypeError(f"c_tmp must be torch.float32 on {output.device}")
+    if topk_weights.dtype != torch.float32 or topk_weights.device != output.device:
+        raise TypeError(f"topk_weights must be torch.float32 on {output.device}")
+
+    n_tiles = _covering_count(int(launch.size_n), int(launch.tile_n))
+    grid_x = min(
+        int(torch.cuda.get_device_properties(output.device).multi_processor_count)
+        * int(launch.blocks_per_sm),
+        max(int(launch.max_m_blocks) * int(n_tiles), 1),
+    )
+    stream = current_cuda_stream() if stream is None else stream
+    launch.compiled(
+        make_ptr(
+            element_dtype,
+            a.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            element_dtype,
+            a_alt.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        weight,
+        make_ptr(
+            element_dtype,
+            output.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        scale,
+        global_scale,
+        packed_route_indices,
+        block_expert_ids,
+        packed_route_count,
+        topk_weights,
+        c_tmp,
+        workspace,
+        int(active_m),
+        int(grid_x),
+        stream,
+    )
 
 
 def pack_topk_routes_by_expert(

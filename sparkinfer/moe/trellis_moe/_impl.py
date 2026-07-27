@@ -760,6 +760,9 @@ def run_trellis_moe(*, binding: TrellisMoEBinding) -> torch.Tensor:
 def clear_trellis_moe_caches() -> None:
     """Clear the shared W4A16 compile caches used by this planned op."""
     clear_w4a16_kernel_cache()
+    from ._lora_kernels import clear_trellis_lora_stage_cache
+
+    clear_trellis_lora_stage_cache()
 
 
 __all__ = [
